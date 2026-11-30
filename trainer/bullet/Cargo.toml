@@ -1,0 +1,17 @@
+[package]
+name = "cg-train"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bullet_lib = { git = "https://github.com/jw1912/bullet", rev = "579b78b" }
+bullet-trainer = { git = "https://github.com/jw1912/bullet", rev = "579b78b" }
+bulletformat = "1.8.0"
+zstd = "0.13"
+
+[features]
+cuda = ["bullet_lib/cuda"]
+metal = ["bullet_lib/metal"]
+
+[profile.release]
+opt-level = 3

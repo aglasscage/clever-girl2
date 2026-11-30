@@ -1,0 +1,6 @@
+build/
+tests/local/
+.DS_Store
+*.swp
+books/
+data/
