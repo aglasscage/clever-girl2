@@ -137,6 +137,7 @@ int reductions[64][64];
 // walking into an attack is the rarer good move of the two, so it costs more than escaping gains
 constexpr int threat_escape = 8250;
 constexpr int threat_enter = 16876;
+constexpr int attack_bonus = 4125;
 
 // the root moves that hold a tablebase draw, empty when the root isn't one
 move_list root_keep;
@@ -482,17 +483,17 @@ void prefetch(uint64_t key)
 // kept clear of mate scores
 int corrected_eval(const board& b, int raw_eval, int ply)
 {
-    int eval = raw_eval + td->correction[b.side][b.pawn_key % correction_size] / 32;
-    eval += (td->piece_correction[b.side][white][piece_key(b, white)] + td->piece_correction[b.side][black][piece_key(b, black)]) * 11 / 512;
+    int eval = raw_eval + td->correction[b.side][b.pawn_key % correction_size] * 17 / 512;
+    eval += (td->piece_correction[b.side][white][piece_key(b, white)] + td->piece_correction[b.side][black][piece_key(b, black)]) * 12 / 512;
     if (ply >= 2 && td->stack_piece[ply - 1] != no_piece && td->stack_piece[ply - 2] != no_piece)
     {
-        eval += td->pair_correction[b.side][td->stack_piece[ply - 1] * 64 + td->stack_to[ply - 1]][td->stack_piece[ply - 2] * 64 + td->stack_to[ply - 2]] * 12 / 512;
+        eval += td->pair_correction[b.side][td->stack_piece[ply - 1] * 64 + td->stack_to[ply - 1]][td->stack_piece[ply - 2] * 64 + td->stack_to[ply - 2]] * 14 / 512;
     }
     eval += mop_up(b);
     eval = material_scale(b, eval);
 
     // the closer the fifty move rule the less any advantage is worth
-    eval = eval * (220 - std::min(b.halfmove, 100)) / 220;
+    eval = eval * (214 - std::min(b.halfmove, 100)) / 214;
     return std::clamp(eval, -mate_bound + 1, mate_bound - 1);
 }
 
@@ -503,21 +504,21 @@ void update_correction(const board& b, int raw_eval, int score, int depth, int p
     int weight = std::min(depth + 1, 16);
 
     // the piece tables learn what the pawn table didn't explain
-    int pawn_part = raw_eval + td->correction[b.side][b.pawn_key % correction_size] / 32;
+    int pawn_part = raw_eval + td->correction[b.side][b.pawn_key % correction_size] * 17 / 512;
     int piece_error = std::clamp(score - pawn_part, -400, 400);
     for (int color = white; color <= black; color++)
     {
         int16_t& pc = td->piece_correction[b.side][color][piece_key(b, color)];
-        pc += (piece_error * 16 - pc) * weight / 156;
+        pc += (piece_error * 16 - pc) * weight / 153;
     }
     if (ply >= 2 && td->stack_piece[ply - 1] != no_piece && td->stack_piece[ply - 2] != no_piece)
     {
         int16_t& pair = td->pair_correction[b.side][td->stack_piece[ply - 1] * 64 + td->stack_to[ply - 1]][td->stack_piece[ply - 2] * 64 + td->stack_to[ply - 2]];
-        pair += (piece_error * 16 - pair) * weight / 156;
+        pair += (piece_error * 16 - pair) * weight / 153;
     }
 
     int16_t& c = td->correction[b.side][b.pawn_key % correction_size];
-    c += (error * 16 - c) * weight / 156;
+    c += (error * 16 - c) * weight / 153;
 }
 
 // squares the pawns of one side attack
@@ -590,6 +591,12 @@ void score_moves(const board& b, const move_list& list, int* scores, move tt_mov
     }
     const bitboard* threats = td->lesser_threats[ply];
 
+    // their pieces worth more than each of ours, by our piece type
+    bitboard theirs = b.colors[b.side ^ 1];
+    bitboard big = theirs & (b.pieces[rook] | b.pieces[queen]);
+    bitboard worth_more[6] = {(theirs & (b.pieces[knight] | b.pieces[bishop])) | big, big, big, theirs & b.pieces[queen], 0, 0};
+    bitboard occ = occupied(b);
+
     for (int i = 0; i < list.size; i++)
     {
         move m = list.moves[i];
@@ -638,14 +645,14 @@ void score_moves(const board& b, const move_list& list, int* scores, move tt_mov
             continue;
         }
 
-        int score = (history_row[from * 64 + to] * 41 + pawn_row[piece * 64 + to] * 57) / 64;
+        int score = (history_row[from * 64 + to] * 43 + pawn_row[piece * 64 + to] * 57) / 64;
         if (cont_rows[0] != nullptr)
         {
             score += cont_rows[0][piece * 64 + to] * 87 / 64;
         }
         if (cont_rows[1] != nullptr)
         {
-            score += cont_rows[1][piece * 64 + to] * 76 / 64;
+            score += cont_rows[1][piece * 64 + to] * 79 / 64;
         }
         if (cont_rows[2] != nullptr)
         {
@@ -673,6 +680,16 @@ void score_moves(const board& b, const move_list& list, int* scores, move tt_mov
             if (threats[knight] & bb(to))
             {
                 score -= threat_enter;
+            }
+        }
+
+        // landing safely where it attacks something worth more makes them answer
+        if (worth_more[type] && !(threats[type] & bb(to)) && !(type != pawn && (threats[knight] & bb(to))))
+        {
+            bitboard hits = type == pawn ? pawn_attacks[b.side][to] : piece_attacks(type, to, occ ^ bb(from));
+            if (hits & worth_more[type])
+            {
+                score += attack_bonus;
             }
         }
         scores[i] = score;
@@ -790,6 +807,17 @@ int qsearch(const board& b, int alpha, int beta, int ply)
     if (!checked)
     {
         best = corrected_eval(b, cached_evaluate(b, ply), ply);
+        if (tt_hit)
+        {
+            // a searched score beats the eval where its bound says which side it errs on
+            int score = score_from_tt(entry.score, ply);
+            if (std::abs(score) < mate_bound && (entry.bound == exact_bound
+                || (entry.bound == lower_bound && score > best)
+                || (entry.bound == upper_bound && score < best)))
+            {
+                best = score;
+            }
+        }
         if (best >= beta)
         {
             return best;
@@ -1018,11 +1046,11 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
     // beta the opponent is very unlikely to catch up in the moves left
     if (!pv_node && !checked && excluded == no_move && depth <= 8 && std::abs(beta) < mate_bound && eval - 136 * (depth - improving) >= beta)
     {
-        return eval - (eval - beta) * 463 / 1024;
+        return eval - (eval - beta) * 500 / 1024;
     }
 
     // razoring: hopelessly below alpha near the leaves, see if qsearch can save it
-    if (!pv_node && !checked && excluded == no_move && depth <= 3 && eval + 265 * depth < alpha)
+    if (!pv_node && !checked && excluded == no_move && depth <= 3 && eval + 269 * depth < alpha)
     {
         int q = qsearch(b, alpha, alpha + 1, ply);
         if (td->stopped)
@@ -1039,7 +1067,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
     // a real search would almost certainly fail high too. not with only pawns left since
     // passing can really be the best move there (zugzwang)
     bitboard our_pieces = b.colors[b.side] & ~b.pieces[pawn] & ~b.pieces[king];
-    if (null_ok && !pv_node && !checked && excluded == no_move && depth >= 3 && our_pieces && eval >= beta + 17 + 1 * depth)
+    if (null_ok && !pv_node && !checked && excluded == no_move && depth >= 3 && our_pieces && eval >= beta + 20 + 2 * depth)
     {
         board next = b;
         make_null_move(next);
@@ -1050,7 +1078,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         td->stack_piece[ply] = no_piece;
         td->double_extensions[ply + 1] = td->double_extensions[ply];
 
-        int r = (44 + depth * 256 / 51) / 16 + std::clamp((eval - beta) / 512, 0, 3);
+        int r = (45 + depth * 256 / 50) / 16 + std::clamp((eval - beta) / 512, 0, 3);
         int score = -negamax(next, -beta, -beta + 1, depth - 1 - r, ply + 1, false, !cut_node);
 
         td->key_count--;
@@ -1107,12 +1135,12 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         int prune_depth = depth;
         if (quiet)
         {
-            prune_depth = std::clamp(depth - reductions[std::min(depth, 63)][std::min(i, 63)] / 1024 + scores[i] / 16198, 0, depth);
+            prune_depth = std::clamp(depth - reductions[std::min(depth, 63)][std::min(i, 63)] / 1024 + scores[i] / 15867, 0, depth);
         }
 
         // late move pruning: near the leaves, after enough quiet moves the rest basically never matter.
         // this and futility/history pruning only get stricter down the list, so everything left goes
-        if (!pv_node && !checked && quiet && best > -mate_bound && depth <= 6 && quiet_count >= (improving ? 4 + depth * depth * 70 / 64 : (4 + depth * depth * 70 / 64) / 2))
+        if (!pv_node && !checked && quiet && best > -mate_bound && depth <= 6 && quiet_count >= (improving ? 4 + depth * depth * 70 / 64 : (4 + depth * depth * 70 / 64) * 52 / 100))
         {
             drop_quiets(b, list, scores, i + 1);
             continue;
@@ -1120,14 +1148,14 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
 
         // futility pruning: a quiet move can't gain much material, so if even a generous
         // margin on top of the static eval doesn't reach alpha it's not worth searching
-        if (!pv_node && !checked && quiet && best > -mate_bound && prune_depth <= 8 && eval + 136 + 172 * prune_depth - 4 * improving + scores[i] * 3 / 1024 <= alpha)
+        if (!pv_node && !checked && quiet && best > -mate_bound && prune_depth <= 8 && eval + 136 + 169 * prune_depth - 2 * improving + scores[i] * 3 / 1024 <= alpha)
         {
             drop_quiets(b, list, scores, i + 1);
             continue;
         }
 
         // a quiet move that just hangs the piece near the leaves
-        if (!pv_node && !checked && quiet && best > -mate_bound && prune_depth <= 9 && !see_at_least(b, m, -92 * prune_depth - scores[i] / 512))
+        if (!pv_node && !checked && quiet && best > -mate_bound && prune_depth <= 9 && !see_at_least(b, m, -90 * prune_depth - scores[i] * 2 / 1024))
         {
             continue;
         }
@@ -1140,7 +1168,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         }
 
         // a quiet move with a very bad history this close to the leaves isn't worth a search
-        if (!pv_node && !checked && quiet && best > -mate_bound && depth <= 6 && scores[i] < -1700 * depth)
+        if (!pv_node && !checked && quiet && best > -mate_bound && depth <= 6 && scores[i] < -1849 * depth)
         {
             drop_quiets(b, list, scores, i + 1);
             continue;
@@ -1149,7 +1177,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         // singular extension: if every other move falls well short of what the hash says
         // this move is worth, it's the only good move here and deserves a deeper look
         int extension = 0;
-        if (ply > 0 && depth >= 4 && m == tt_move && excluded == no_move
+        if (ply > 0 && depth >= 5 && m == tt_move && excluded == no_move
             && entry.depth >= depth - 3 && entry.bound != upper_bound && std::abs(entry.score) < mate_bound)
         {
             int tt_score = score_from_tt(entry.score, ply);
@@ -1184,6 +1212,12 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
                 extension = -1;
             }
         }
+        // near the leaves the eval says fail low but a search said this move does better, look a ply further
+        if (m == tt_move && depth < 4 && ply > 0 && !pv_node && !checked && excluded == no_move
+            && entry.bound == lower_bound && static_eval <= alpha - 49)
+        {
+            extension = 1;
+        }
         // recaptures on the pv keep material even, look a bit further
         if (pv_node && ply > 0 && is_capture(b, m) && to_sq(m) == td->stack_to[ply - 1])
         {
@@ -1206,6 +1240,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         // no better with a cheap zero window search unless they surprise us
         uint64_t nodes_before = td->nodes;
         int score;
+        int beats = 1;
         if (i == 0)
         {
             score = -negamax(next, -beta, -alpha, new_depth, ply + 1, true, !pv_node && !cut_node);
@@ -1221,28 +1256,28 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
                 int r = reductions[std::min(depth, 63)][std::min(i, 63)];
                 if (pv_node)
                 {
-                    r -= 1024;
+                    r -= 994;
                 }
 
                 // moves that keep working elsewhere get searched deeper, ones that don't get cut more.
                 // scores[i] is the move's history score, about +-49000 at most
-                r -= scores[i] / 16198 * 1024;
-                r += scores[i] * 292 / 16384;
+                r -= scores[i] / 15867 * 1024;
+                r += scores[i] * 239 / 16384;
                 if (!pv_node && scores[i] < 0)
                 {
                     r += 566;
                 }
                 if (m == td->killers[ply])
                 {
-                    r -= 719;
+                    r -= 780;
                 }
                 if (alpha_raises > 0)
                 {
-                    r += 1206;
+                    r += 1146;
                 }
                 if (!improving)
                 {
-                    r -= 86;
+                    r -= 69;
                 }
                 if (tt_capture)
                 {
@@ -1251,17 +1286,17 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
                 // a node expected to fail high rarely needs its late moves
                 if (cut_node)
                 {
-                    r += 1024;
+                    r += 1075;
                 }
                 if (ply == 0)
                 {
-                    r += 60;
+                    r += 27;
                 }
                 if (td->cutoffs[ply + 1] > 2)
                 {
                     r += 174;
                 }
-                r -= std::clamp(alpha - eval, 0, 512) * 478 / 512;
+                r -= std::clamp(alpha - eval, 0, 512) * 509 / 512;
                 reduction = std::clamp(r / 1024, 0, depth - 2);
             }
 
@@ -1270,11 +1305,12 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
             {
                 // a big surprise gets a deeper look, a marginal one a shallower one
                 int research_depth = new_depth;
-                if (score > best + 28 + 2 * new_depth)
+                beats++;
+                if (score > best + 31 + 2 * new_depth)
                 {
                     research_depth++;
                 }
-                else if (score < best + 5)
+                else if (score < best + 4)
                 {
                     research_depth--;
                 }
@@ -1282,6 +1318,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
             }
             if (score > alpha && score < beta)
             {
+                beats++;
                 score = -negamax(next, -beta, -alpha, new_depth, ply + 1, true, false);
             }
         }
@@ -1327,10 +1364,11 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
                     {
                         td->counter_move[td->stack_piece[ply - 1]][td->stack_to[ply - 1]] = m;
                     }
-                    update_quiet(b, m, ply, bonus);
+                    // a move that kept beating searches meant to dismiss it earns more
+                    update_quiet(b, m, ply, bonus * (34 * (beats - 1) + 64) / 64);
                     for (int j = 0; j < quiet_count; j++)
                     {
-                        update_quiet(b, quiets_tried[j], ply, -bonus * 88 / 100);
+                        update_quiet(b, quiets_tried[j], ply, -bonus * 92 / 100);
                     }
                 }
                 else if (is_capture(b, m))
@@ -1393,7 +1431,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
     // less so the deeper the search behind it
     if (!pv_node && best >= beta && std::abs(best) < mate_bound && std::abs(beta) < mate_bound)
     {
-        return (best * depth * 100 + beta * 100) / (depth * 100 + 100);
+        return (best * depth * 94 + beta * 100) / (depth * 94 + 100);
     }
     return best;
 }
@@ -1445,7 +1483,7 @@ bool same_tb_move(move m, move tb)
 // lands outside it. false if the search was stopped partway, score is only updated by a full result
 bool iterate(const board& b, int depth, int& score)
 {
-    int window = 27;
+    int window = 25;
     int alpha = -infinity;
     int beta = infinity;
     if (depth >= 4)
@@ -1479,7 +1517,7 @@ bool iterate(const board& b, int depth, int& score)
             score = result;
             return true;
         }
-        window = window * 204 / 100;
+        window = window * 194 / 100;
     }
 }
 
@@ -1718,7 +1756,7 @@ void init_search()
     {
         for (int i = 1; i < 64; i++)
         {
-            reductions[depth][i] = int(1024 * (0.35 + std::log(depth) * std::log(i) / 2.60));
+            reductions[depth][i] = int(1024 * (0.35 + std::log(depth) * std::log(i) / 2.53));
         }
     }
 }

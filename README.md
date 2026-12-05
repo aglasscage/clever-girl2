@@ -14,6 +14,7 @@ A UCI chess engine written in C++20.
 | Version | Elo | Notes |
 | --- | --- | --- |
 | 2.0 | ~3615 | First release |
+| 2.1 | ~3618 | Search tuned again, four small search rules, net also trained on positions from inside the search |
 
 <sub><i>Elo is our own estimate on the CCRL 40/15 4-CPU scale, not an official rating. From 1000 games at 4 threads
 and the list's own time control against 9 engines on that list. Faster games against 12 of them read a bit higher.</i></sub>
@@ -22,12 +23,12 @@ and the list's own time control against 9 engines on that list. Faster games aga
 
 | CPU | Windows | Linux |
 | --- | --- | --- |
-| avx2: Intel Haswell and newer, AMD Zen and newer | `clever-girl-2.0-windows-avx2.exe` | `clever-girl-2.0-linux-avx2` |
-| avx-512 with vnni: AMD Zen 4 and newer, Intel 11th gen Core, Ice Lake and newer Xeons | `clever-girl-2.0-windows-avx512vnni.exe` | `clever-girl-2.0-linux-avx512vnni` |
+| avx2: Intel Haswell and newer, AMD Zen and newer | `clever-girl-2.1-windows-avx2.exe` | `clever-girl-2.1-linux-avx2` |
+| avx-512 with vnni: AMD Zen 4 and newer, Intel 11th gen Core, Ice Lake and newer Xeons | `clever-girl-2.1-windows-avx512vnni.exe` | `clever-girl-2.1-linux-avx512vnni` |
 
 The avx-512 build is about 4% faster where it runs. Intel 12th to 14th gen Core has no avx-512, use the avx2
 build there. The linux builds are static. Both builds search exactly the same way. To check a download, run it
-with `bench`: it must print `1314559 nodes`.
+with `bench`: it must print `2077927 nodes`.
 
 ## Build
 

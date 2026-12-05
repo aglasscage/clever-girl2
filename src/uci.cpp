@@ -403,7 +403,7 @@ void uci_loop()
 
         if (command == "uci")
         {
-            send("id name Clever Girl 2.0");
+            send("id name Clever Girl 2.1");
             send("id author Seth Kasmann");
             send("option name Hash type spin default " + std::to_string(default_hash_mb) + " min 1 max 4096");
             send("option name Threads type spin default 1 min 1 max 256");
