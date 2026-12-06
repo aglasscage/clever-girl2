@@ -9,6 +9,8 @@ A UCI chess engine written in C++20.
 1. No direct distillation: every training score comes from Clever Girl's own search.
 2. No indirect distillation: every training position comes from Clever Girl's own games.
 
+<sub><i>Clever Girl generated and labelled ~24 billion positions across 11 generations of self-play. The current net was trained on ~13 billion of them.</i></sub>
+
 ## Versions
 
 | Version | Elo | Notes |
