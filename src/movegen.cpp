@@ -58,8 +58,7 @@ bitboard attackers_to(const board& b, int sq, bitboard occ)
 
 bool in_check(const board& b)
 {
-    int king_sq = lsb(piece_bb(b, b.side, king));
-    return attackers_to(b, king_sq, occupied(b)) & b.colors[b.side ^ 1];
+    return attacked(b, lsb(piece_bb(b, b.side, king)), b.side ^ 1);
 }
 
 void generate_moves(const board& b, move_list& list, bool captures_only)

@@ -711,7 +711,7 @@ void update(accumulator& child, const accumulator& parent, const board& b, move 
     else if (flag_of(m) == en_passant)
     {
         sub_piece[subs] = make_piece(us ^ 1, pawn);
-        sub_sq[subs] = us == white ? to - 8 : to + 8;
+        sub_sq[subs] = ep_victim(us, to);
         subs++;
     }
     else if (flag_of(m) == castle)

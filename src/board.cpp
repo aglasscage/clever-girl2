@@ -75,8 +75,7 @@ void make_move(board& b, move m)
 
     if (flag == en_passant)
     {
-        // the captured pawn is behind the square we moved to
-        remove_piece(b, us == white ? to - 8 : to + 8);
+        remove_piece(b, ep_victim(us, to));
     }
     else if (flag == castle)
     {

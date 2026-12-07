@@ -77,6 +77,12 @@ inline void move_piece(board& b, int from, int to)
     put_piece(b, piece, to);
 }
 
+// the pawn taken en passant sits behind the square the capturing pawn moves to
+constexpr int ep_victim(int us, int to)
+{
+    return us == white ? to - 8 : to + 8;
+}
+
 void make_move(board& b, move m);
 
 // pass the turn, only used by null move pruning in search

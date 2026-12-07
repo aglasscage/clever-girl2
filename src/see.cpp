@@ -17,7 +17,7 @@ bool see_at_least(const board& b, move m, int threshold)
     if (flag_of(m) == en_passant)
     {
         captured = piece_values[pawn];
-        occ ^= bb(b.side == white ? to - 8 : to + 8);
+        occ ^= bb(ep_victim(b.side, to));
     }
 
     // best case, nothing takes back

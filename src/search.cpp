@@ -39,6 +39,9 @@ constexpr int correction_size = 16384;
 // pawn structures the pawn history tells apart
 constexpr int pawn_history_size = 1024;
 
+// continuation history looks at the moves this many plies back
+constexpr int cont_plies[3] = {1, 2, 4};
+
 std::chrono::steady_clock::time_point start_time;
 int soft_limit;
 int hard_limit;
@@ -346,6 +349,22 @@ int score_from_tt(int score, int ply)
     return score;
 }
 
+// can a stored bound answer this window on its own
+bool tt_cutoff(const tt_entry& entry, int score, int alpha, int beta)
+{
+    return entry.bound == exact_bound
+        || (entry.bound == lower_bound && score >= beta)
+        || (entry.bound == upper_bound && score <= alpha);
+}
+
+// a searched score beats the eval where its bound says which side it errs on
+bool tt_beats_eval(const tt_entry& entry, int score, int eval)
+{
+    return std::abs(score) < mate_bound && (entry.bound == exact_bound
+        || (entry.bound == lower_bound && score > eval)
+        || (entry.bound == upper_bound && score < eval));
+}
+
 bool is_capture(const board& b, move m)
 {
     return b.squares[to_sq(m)] != no_piece || flag_of(m) == en_passant;
@@ -378,9 +397,9 @@ void update_quiet(const board& b, move m, int ply, int bonus)
     int piece = b.squares[from_sq(m)];
     apply_bonus(td->history[b.side][from_sq(m)][to_sq(m)], bonus);
     apply_bonus(td->pawn_history[b.pawn_key % pawn_history_size][piece][to_sq(m)], bonus);
-    for (int back : {1, 2, 4})
+    for (int k = 0; k < 3; k++)
     {
-        int p = ply - back;
+        int p = ply - cont_plies[k];
         if (p >= 0 && td->stack_piece[p] != no_piece)
         {
             apply_bonus(td->cont_history[td->stack_piece[p]][td->stack_to[p]][piece][to_sq(m)], bonus);
@@ -580,10 +599,9 @@ void score_moves(const board& b, const move_list& list, int* scores, move tt_mov
     const int16_t* history_row = td->history[b.side][0];
     const int16_t* pawn_row = td->pawn_history[b.pawn_key % pawn_history_size][0];
     const int16_t* cont_rows[3] = {nullptr, nullptr, nullptr};
-    int back[3] = {1, 2, 4};
     for (int k = 0; k < 3; k++)
     {
-        int p = ply - back[k];
+        int p = ply - cont_plies[k];
         if (p >= 0 && td->stack_piece[p] != no_piece)
         {
             cont_rows[k] = td->cont_history[td->stack_piece[p]][td->stack_to[p]][0];
@@ -790,9 +808,7 @@ int qsearch(const board& b, int alpha, int beta, int ply)
     if (tt_hit && !pv_node)
     {
         int score = score_from_tt(entry.score, ply);
-        if (entry.bound == exact_bound
-            || (entry.bound == lower_bound && score >= beta)
-            || (entry.bound == upper_bound && score <= alpha))
+        if (tt_cutoff(entry, score, alpha, beta))
         {
             return score;
         }
@@ -809,11 +825,8 @@ int qsearch(const board& b, int alpha, int beta, int ply)
         best = corrected_eval(b, cached_evaluate(b, ply), ply);
         if (tt_hit)
         {
-            // a searched score beats the eval where its bound says which side it errs on
             int score = score_from_tt(entry.score, ply);
-            if (std::abs(score) < mate_bound && (entry.bound == exact_bound
-                || (entry.bound == lower_bound && score > best)
-                || (entry.bound == upper_bound && score < best)))
+            if (tt_beats_eval(entry, score, best))
             {
                 best = score;
             }
@@ -977,9 +990,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
     if (tt_hit && !pv_node && excluded == no_move && entry.depth >= depth)
     {
         int score = score_from_tt(entry.score, ply);
-        if (entry.bound == exact_bound
-            || (entry.bound == lower_bound && score >= beta)
-            || (entry.bound == upper_bound && score <= alpha))
+        if (tt_cutoff(entry, score, alpha, beta))
         {
             return score;
         }
@@ -1034,9 +1045,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
     if (tt_hit && !checked && excluded == no_move && entry.depth > 0)
     {
         int tt_score = score_from_tt(entry.score, ply);
-        if (std::abs(tt_score) < mate_bound && (entry.bound == exact_bound
-            || (entry.bound == lower_bound && tt_score > eval)
-            || (entry.bound == upper_bound && tt_score < eval)))
+        if (tt_beats_eval(entry, tt_score, eval))
         {
             eval = tt_score;
         }
@@ -1138,9 +1147,12 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
             prune_depth = std::clamp(depth - reductions[std::min(depth, 63)][std::min(i, 63)] / 1024 + scores[i] / 15867, 0, depth);
         }
 
+        // no pruning on the pv, in check, or before some move has escaped mate
+        bool can_prune = !pv_node && !checked && best > -mate_bound;
+
         // late move pruning: near the leaves, after enough quiet moves the rest basically never matter.
         // this and futility/history pruning only get stricter down the list, so everything left goes
-        if (!pv_node && !checked && quiet && best > -mate_bound && depth <= 6 && quiet_count >= (improving ? 4 + depth * depth * 70 / 64 : (4 + depth * depth * 70 / 64) * 52 / 100))
+        if (can_prune && quiet && depth <= 6 && quiet_count >= (improving ? 4 + depth * depth * 70 / 64 : (4 + depth * depth * 70 / 64) * 52 / 100))
         {
             drop_quiets(b, list, scores, i + 1);
             continue;
@@ -1148,27 +1160,27 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
 
         // futility pruning: a quiet move can't gain much material, so if even a generous
         // margin on top of the static eval doesn't reach alpha it's not worth searching
-        if (!pv_node && !checked && quiet && best > -mate_bound && prune_depth <= 8 && eval + 136 + 169 * prune_depth - 2 * improving + scores[i] * 3 / 1024 <= alpha)
+        if (can_prune && quiet && prune_depth <= 8 && eval + 136 + 169 * prune_depth - 2 * improving + scores[i] * 3 / 1024 <= alpha)
         {
             drop_quiets(b, list, scores, i + 1);
             continue;
         }
 
         // a quiet move that just hangs the piece near the leaves
-        if (!pv_node && !checked && quiet && best > -mate_bound && prune_depth <= 9 && !see_at_least(b, m, -90 * prune_depth - scores[i] * 2 / 1024))
+        if (can_prune && quiet && prune_depth <= 9 && !see_at_least(b, m, -90 * prune_depth - scores[i] * 2 / 1024))
         {
             continue;
         }
 
         // a capture that loses a lot of material this close to the leaves isn't worth a search.
         // only ones score_moves already found losing (negative score) need see run again
-        if (!pv_node && !checked && !quiet && best > -mate_bound && depth <= 6 && scores[i] < 0 && !see_at_least(b, m, -96 * depth))
+        if (can_prune && !quiet && depth <= 6 && scores[i] < 0 && !see_at_least(b, m, -96 * depth))
         {
             continue;
         }
 
         // a quiet move with a very bad history this close to the leaves isn't worth a search
-        if (!pv_node && !checked && quiet && best > -mate_bound && depth <= 6 && scores[i] < -1849 * depth)
+        if (can_prune && quiet && depth <= 6 && scores[i] < -1849 * depth)
         {
             drop_quiets(b, list, scores, i + 1);
             continue;
