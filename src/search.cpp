@@ -838,11 +838,11 @@ int qsearch(const board& b, int alpha, int beta, int ply)
         alpha = std::max(alpha, best);
     }
 
-    // in check every evasion has to be looked at, not just captures
     if (checked)
     {
         find_lesser_threats(b, ply);
     }
+    // in check every evasion has to be looked at, not just captures
     move_list list;
     generate_moves(b, list, !checked);
     if (checked && list.size == 0)

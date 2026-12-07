@@ -28,10 +28,9 @@ const int16_t (*ft_weights)[hidden_size];
 constexpr int ft_bytes = king_buckets * 768 * hidden_size * sizeof(int16_t);
 int16_t ft_biases[hidden_size];
 
-// each half's first half times its second half, then two small layers, one set per material stage.
+// each half's first half times its second half, then three small layers, 8 sets of them by material.
 // all integer so every machine gets the same evals. file starts with net_marker, debug builds check it
 [[maybe_unused]] constexpr int net_marker = 0x44454538;
-// the small layers come in 8 by material
 constexpr int output_buckets = 8;
 constexpr int l2_size = 16;
 constexpr int l3_size = 32;

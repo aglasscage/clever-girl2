@@ -36,7 +36,7 @@ inline std::atomic<bool> stop_requested = false;
 inline int move_overhead = 10;
 
 // game_keys holds every position of the game so far, for spotting repetitions.
-// prints info lines while it goes and bestmove at the end
+// prints info lines while it goes and bestmove at the end, unless limits.silent is set
 search_result search(const board& b, const std::vector<uint64_t>& game_keys, const search_limits& limits);
 
 // sets up the search's tables, call once at startup

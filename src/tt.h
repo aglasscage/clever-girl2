@@ -12,7 +12,7 @@ enum
     exact_bound = 3
 };
 
-// 16 byte aligned so the table can start on a cache line
+// padded to 16 bytes so four entries fill one cache line
 struct alignas(16) tt_entry
 {
     uint64_t key;
