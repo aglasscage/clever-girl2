@@ -2,7 +2,7 @@
 #include "movegen.h"
 #include "see.h"
 
-bool see_at_least(const board& b, move m, int threshold)
+bool see_at_least(const board& b, const attack_maps& theirs, move m, int threshold)
 {
     int from = from_sq(m);
     int to = to_sq(m);
@@ -27,7 +27,13 @@ bool see_at_least(const board& b, move m, int threshold)
         return false;
     }
 
-    // worst case, the piece is lost for nothing. about 1 in 7 calls stop at one of these two
+    // nothing of theirs hits the square, or could once the piece leaves
+    if (!(theirs.all & bb(to)) && !(theirs.sliders & bb(from)) && flag_of(m) != en_passant)
+    {
+        return true;
+    }
+
+    // worst case, the piece is lost for nothing
     int on_square = is_promotion(m) ? promo_type(m) : type_of(b.squares[from]);
     swing = piece_values[on_square] - swing;
     if (swing <= 0)

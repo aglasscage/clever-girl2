@@ -2,7 +2,7 @@
 
 # Clever Girl 2
 
-A UCI chess engine written in C++20.
+A UCI chess engine written in C++20 and x86-64 assembly.
 
 ## Training rules
 
@@ -17,37 +17,40 @@ A UCI chess engine written in C++20.
 | --- | --- | --- |
 | 2.0 | ~3615 | First release |
 | 2.1 | ~3618 | Search tuned again, four small search rules, net also trained on positions from inside the search |
+| 2.2 | ~3630 | Much faster search, shared history between threads |
 
-<sub><i>Elo is our own estimate on the CCRL 40/15 4-CPU scale, not an official rating. From 1000 games at 4 threads
-and the list's own time control against 9 engines on that list. Faster games against 12 of them read a bit higher.</i></sub>
+<sub><i>Elo is our own estimate on the CCRL 40/15 4-CPU scale, not an official rating.</i></sub>
 
 ## Downloads
 
-| CPU | Windows | Linux |
-| --- | --- | --- |
-| avx2: Intel Haswell and newer, AMD Zen and newer | `clever-girl-2.1-windows-avx2.exe` | `clever-girl-2.1-linux-avx2` |
-| avx-512 with vnni: AMD Zen 4 and newer, Intel 11th gen Core, Ice Lake and newer Xeons | `clever-girl-2.1-windows-avx512vnni.exe` | `clever-girl-2.1-linux-avx512vnni` |
+| Windows | Linux |
+| --- | --- |
+| `clever-girl-2.2-windows.exe` | `clever-girl-2.2-linux` |
 
-The avx-512 build is about 4% faster where it runs. Intel 12th to 14th gen Core has no avx-512, use the avx2
-build there. The linux builds are static. Both builds search exactly the same way. To check a download, run it
-with `bench`: it must print `2077927 nodes`.
+Needs avx2 (Intel Haswell or newer, AMD Zen or newer). It uses avx-vnni or avx-512 by itself when the cpu has it
+and it's faster. To check a download, run it with `bench`. It should print `2077927 nodes`.
+
+<sub>Only use the two `slow-over-64-threads` files if you need more than 64 threads. Future releases will probably
+drop them.</sub>
 
 ## Build
 
 ```
-make                                  # build/clever-girl2, for this machine
-make ARCH=x86-64-v3                   # runs on any x86 cpu with avx2
-make ARCH="x86-64-v4 -mavx512vnni"    # avx-512 with vnni
-make debug                            # sanitizers, build/clever-girl2-debug
+make -C asm                           # x86-64 assembly, the fastest one, asm/obj/clever-girl2
+make                                  # C++, build/clever-girl2, for this machine
+make ARCH=x86-64-v3                   # C++, runs on any x86 cpu with avx2
+make ARCH="x86-64-v4 -mavx512vnni"    # C++, avx-512 with vnni
+make debug                            # C++ with sanitizers, build/clever-girl2-debug
 ```
 
-Needs clang (with lld on linux) and xxd. The net is built into the binary. On x86 use a build with at least
-avx2: without it the net runs on plain scalar code and the engine is several times slower.
+Needs clang (with lld on linux) and xxd, the assembly also python3 with numpy. The net is built into the
+binary. On x86 use a build with at least avx2: without it the net runs on plain scalar code and the engine is
+several times slower.
 
 ## UCI options
 
 - `Hash` (MB, default 256; a size the machine can't give is halved until it fits)
-- `Threads` (default 1)
+- `Threads` (default 1, up to 64 in the assembly and 256 in the C++)
 - `Move Overhead` (ms kept back from the clock, default 10)
 - `SyzygyPath` (folders of Syzygy tablebases, split by `:`, or `;` on windows)
 
@@ -67,7 +70,7 @@ avx2: without it the net runs on plain scalar code and the engine is several tim
 - Singular extensions
 - History: quiet, capture, continuation and pawn structure
 - Eval correction history
-- Lazy SMP for more threads
+- Lazy SMP for more threads, with shared history. A thread leaves a move for later while another one is at it
 
 **Eval**
 

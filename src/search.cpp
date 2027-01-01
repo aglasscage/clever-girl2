@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <pthread.h>
 #include <sstream>
 #include <string>
@@ -47,23 +48,10 @@ int soft_limit;
 int hard_limit;
 uint64_t node_limit;
 
-// everything a search thread changes as it goes, one set per thread (the Threads option). each
-// searching thread reaches its own set through td
-struct thread_data
+// what the search learns about moves and evals. all threads share one set without locks, an update
+// lost now and then doesn't matter
+struct learned_tables
 {
-    uint64_t nodes;
-    bool stopped;
-
-    // the depth a helper is searching
-    int root_depth;
-
-    // nodes spent under each root move this search, by from and to square
-    uint64_t root_nodes[64][64];
-
-    // the key of every position on the way here, the game's first and then the line being searched
-    uint64_t keys[max_game_keys + max_ply];
-    int key_count;
-
     // how often each quiet move caused a cutoff, by side, from and to
     int16_t history[2][64][64];
 
@@ -87,8 +75,34 @@ struct thread_data
     // and for the last two moves together: [side][piece and to one ply back][piece and to two plies back]
     int16_t pair_correction[2][768][768];
 
+    // the quiet move that refuted each opponent move last time, by its piece and to square
+    move counter_move[12][64];
+};
+learned_tables* learned;
+
+// everything else a search thread changes as it goes, one set per thread (the Threads option). each
+// searching thread reaches its own set through td
+struct thread_data
+{
+    uint64_t nodes;
+    bool stopped;
+
+    // the depth a helper is searching
+    int root_depth;
+
+    // nodes spent under each root move this search, by from and to square
+    uint64_t root_nodes[64][64];
+
+    // the key of every position on the way here, the game's first and then the line being searched
+    uint64_t keys[max_game_keys + max_ply];
+    int key_count;
+
     // the net's first layer at each ply, children are updated from their parent
     accumulator acc_stack[max_ply + 1];
+
+    // did the net run at each ply, and evals done ahead of time
+    bool net_ran[max_ply + 1];
+    int early_eval[max_ply + 1];
 
     // the piece moved and where it went at each ply, for continuation history.
     // no_piece after a null move
@@ -96,14 +110,8 @@ struct thread_data
     int stack_to[max_ply];
     int stack_from[max_ply];
 
-    // the quiet move that refuted each opponent move last time, by its piece and to square
-    move counter_move[12][64];
-
     // the last quiet move that caused a cutoff at each ply
     move killers[max_ply];
-
-    // where each of our piece types can be hit by something cheaper of theirs, per ply
-    bitboard lesser_threats[max_ply][6];
 
     // static eval at each ply, to see if things are getting better for the side to move
     int eval_stack[max_ply];
@@ -133,6 +141,9 @@ std::atomic<int> main_done = 0;
 constexpr int eval_cache_size = 1 << 22;
 uint64_t* eval_cache;
 
+// the keys of late moves' positions that some thread is searching right now
+std::atomic<uint64_t> busy[4096];
+
 // how much to reduce a late quiet move, by depth and move number, in 1024ths of a ply
 int reductions[64][64];
 
@@ -159,8 +170,9 @@ void set_time_limits(int side, int move_number, const search_limits& limits)
 
     if (limits.movetime > 0)
     {
-        soft_limit = limits.movetime;
-        hard_limit = limits.movetime;
+        // the gui's lag comes out of this too, same as with a clock
+        soft_limit = std::max(limits.movetime - move_overhead, 1);
+        hard_limit = soft_limit;
     }
     else if (limits.has_clock)
     {
@@ -395,21 +407,21 @@ int history_bonus(int depth)
 void update_quiet(const board& b, move m, int ply, int bonus)
 {
     int piece = b.squares[from_sq(m)];
-    apply_bonus(td->history[b.side][from_sq(m)][to_sq(m)], bonus);
-    apply_bonus(td->pawn_history[b.pawn_key % pawn_history_size][piece][to_sq(m)], bonus);
+    apply_bonus(learned->history[b.side][from_sq(m)][to_sq(m)], bonus);
+    apply_bonus(learned->pawn_history[b.pawn_key % pawn_history_size][piece][to_sq(m)], bonus);
     for (int k = 0; k < 3; k++)
     {
         int p = ply - cont_plies[k];
         if (p >= 0 && td->stack_piece[p] != no_piece)
         {
-            apply_bonus(td->cont_history[td->stack_piece[p]][td->stack_to[p]][piece][to_sq(m)], bonus);
+            apply_bonus(learned->cont_history[td->stack_piece[p]][td->stack_to[p]][piece][to_sq(m)], bonus);
         }
     }
 }
 
 void update_capture(const board& b, move m, int bonus)
 {
-    apply_bonus(td->capture_history[b.squares[from_sq(m)]][to_sq(m)][captured_type(b, m)], bonus);
+    apply_bonus(learned->capture_history[b.squares[from_sq(m)]][to_sq(m)][captured_type(b, m)], bonus);
 }
 
 // a hash of one color's knights, bishops, rooks, queens and king
@@ -471,17 +483,31 @@ int mop_up(const board& b)
     return 0;
 }
 
+constexpr int no_eval = 1 << 30;
+
+// a new position's first child is nearly always new too, so run the net while its hash entry loads
+void evaluate_ahead(const board& next, int ply, bool first_child, bool checked)
+{
+    bool now = first_child && td->net_ran[ply] && !checked;
+    td->early_eval[ply + 1] = now ? nnue_evaluate(td->acc_stack[ply + 1], next) : no_eval;
+}
+
 // cached net eval, about a quarter of evals are positions we've seen before (re-searches, razoring,
 // next iteration)
 int cached_evaluate(const board& b, int ply)
 {
     uint64_t& slot = eval_cache[b.key & (eval_cache_size - 1)];
-    uint64_t seen = slot;
-    if ((seen ^ b.key) >> 16 == 0)
+    int eval = td->early_eval[ply];
+    if (eval == no_eval)
     {
-        return int16_t(seen);
+        uint64_t seen = slot;
+        if ((seen ^ b.key) >> 16 == 0)
+        {
+            return int16_t(seen);
+        }
+        eval = nnue_evaluate(td->acc_stack[ply], b);
     }
-    int eval = nnue_evaluate(td->acc_stack[ply], b);
+    td->net_ran[ply] = true;
 
     // one that doesn't fit in 16 bits just isn't kept
     if (eval == int16_t(eval))
@@ -502,11 +528,11 @@ void prefetch(uint64_t key)
 // kept clear of mate scores
 int corrected_eval(const board& b, int raw_eval, int ply)
 {
-    int eval = raw_eval + td->correction[b.side][b.pawn_key % correction_size] * 17 / 512;
-    eval += (td->piece_correction[b.side][white][piece_key(b, white)] + td->piece_correction[b.side][black][piece_key(b, black)]) * 12 / 512;
+    int eval = raw_eval + learned->correction[b.side][b.pawn_key % correction_size] * 17 / 512;
+    eval += (learned->piece_correction[b.side][white][piece_key(b, white)] + learned->piece_correction[b.side][black][piece_key(b, black)]) * 12 / 512;
     if (ply >= 2 && td->stack_piece[ply - 1] != no_piece && td->stack_piece[ply - 2] != no_piece)
     {
-        eval += td->pair_correction[b.side][td->stack_piece[ply - 1] * 64 + td->stack_to[ply - 1]][td->stack_piece[ply - 2] * 64 + td->stack_to[ply - 2]] * 14 / 512;
+        eval += learned->pair_correction[b.side][td->stack_piece[ply - 1] * 64 + td->stack_to[ply - 1]][td->stack_piece[ply - 2] * 64 + td->stack_to[ply - 2]] * 14 / 512;
     }
     eval += mop_up(b);
     eval = material_scale(b, eval);
@@ -523,219 +549,342 @@ void update_correction(const board& b, int raw_eval, int score, int depth, int p
     int weight = std::min(depth + 1, 16);
 
     // the piece tables learn what the pawn table didn't explain
-    int pawn_part = raw_eval + td->correction[b.side][b.pawn_key % correction_size] * 17 / 512;
+    int pawn_part = raw_eval + learned->correction[b.side][b.pawn_key % correction_size] * 17 / 512;
     int piece_error = std::clamp(score - pawn_part, -400, 400);
     for (int color = white; color <= black; color++)
     {
-        int16_t& pc = td->piece_correction[b.side][color][piece_key(b, color)];
+        int16_t& pc = learned->piece_correction[b.side][color][piece_key(b, color)];
         pc += (piece_error * 16 - pc) * weight / 153;
     }
     if (ply >= 2 && td->stack_piece[ply - 1] != no_piece && td->stack_piece[ply - 2] != no_piece)
     {
-        int16_t& pair = td->pair_correction[b.side][td->stack_piece[ply - 1] * 64 + td->stack_to[ply - 1]][td->stack_piece[ply - 2] * 64 + td->stack_to[ply - 2]];
+        int16_t& pair = learned->pair_correction[b.side][td->stack_piece[ply - 1] * 64 + td->stack_to[ply - 1]][td->stack_piece[ply - 2] * 64 + td->stack_to[ply - 2]];
         pair += (piece_error * 16 - pair) * weight / 153;
     }
 
-    int16_t& c = td->correction[b.side][b.pawn_key % correction_size];
+    int16_t& c = learned->correction[b.side][b.pawn_key % correction_size];
     c += (error * 16 - c) * weight / 153;
 }
 
-// squares the pawns of one side attack
-bitboard pawn_attack_map(const board& b, int color)
+// squares a bishop or rook would hit one of these from
+bitboard slider_hits(int type, bitboard targets, bitboard occ)
 {
-    bitboard p = piece_bb(b, color, pawn);
-    if (color == white)
+    bitboard from = 0;
+    while (targets)
     {
-        return ((p << 7) & ~file_h) | ((p << 9) & ~file_a);
+        from |= piece_attacks(type, pop_lsb(targets), occ);
     }
-    return ((p >> 9) & ~file_h) | ((p >> 7) & ~file_a);
+    return from;
 }
 
-void find_lesser_threats(const board& b, int ply)
+// captures and promotions: most valuable victim first, then what's worked before. captures that lose
+// material go after the quiet moves
+int score_loud(const board& b, const attack_maps& theirs, move m)
 {
-    int them = b.side ^ 1;
-    bitboard occ = occupied(b);
-    bitboard pawns = pawn_attack_map(b, them);
-    bitboard minors = 0;
-    bitboard rooks = 0;
-    bitboard p = piece_bb(b, them, knight);
-    while (p)
+    int score = 0;
+    bool safe = false;
+    if (is_capture(b, m))
     {
-        minors |= knight_attacks[pop_lsb(p)];
+        int piece = b.squares[from_sq(m)];
+        int taken = captured_type(b, m);
+        score += 10 * piece_values[taken];
+        score += learned->capture_history[piece][to_sq(m)][taken] / 4;
+
+        // taking something worth at least as much as what takes it can't lose material
+        // whatever takes back, so see has nothing to say. about a third of all captures
+        int taker = is_promotion(m) ? promo_type(m) : type_of(piece);
+        safe = piece_values[taken] >= piece_values[taker];
     }
-    p = piece_bb(b, them, bishop);
-    while (p)
+    if (is_promotion(m))
     {
-        minors |= bishop_attacks(pop_lsb(p), occ);
+        score += piece_values[promo_type(m)];
     }
-    p = piece_bb(b, them, rook);
-    while (p)
-    {
-        rooks |= rook_attacks(pop_lsb(p), occ);
-    }
-    td->lesser_threats[ply][pawn] = 0;
-    td->lesser_threats[ply][knight] = pawns;
-    td->lesser_threats[ply][bishop] = pawns;
-    td->lesser_threats[ply][rook] = pawns | minors;
-    td->lesser_threats[ply][queen] = pawns | minors | rooks;
-    td->lesser_threats[ply][king] = 0;
+    return safe || see_at_least(b, theirs, m, 0) ? 100000 + score : -100000 + score;
 }
 
-// ordering score for every move, higher goes first. whatever's the same for the whole node gets looked up
-// once before the loop
-void score_moves(const board& b, const move_list& list, int* scores, move tt_move, int ply)
+constexpr move promo_flags[4] = {promo_queen, promo_knight, promo_rook, promo_bishop};
+
+// 1, 2, 3... compilers are bad at counting in vectors
+constexpr std::array<uint16_t, 256 + 16> count_places()
 {
+    std::array<uint16_t, 256 + 16> places{};
+    for (int i = 0; i < 256 + 16; i++)
+    {
+        places[i] = i + 1;
+    }
+    return places;
+}
+constexpr std::array<uint16_t, 256 + 16> places = count_places();
+
+// all captures and promotions with their ordering scores
+void make_captures(const board& b, const attack_maps& theirs, move_list& list, int* scores, move tt_move)
+{
+    move_sets sets;
+    find_moves(b, theirs, sets, true);
+    for (int k = 0; k < sets.size; k++)
+    {
+        const move_set& set = sets.sets[k];
+        for (bitboard targets = set.to; targets;)
+        {
+            int to = pop_lsb(targets);
+            int from = set.type == pawn ? to - set.from : set.from;
+            for (int j = 0; j < (set.flag == promo_queen ? 4 : 1); j++)
+            {
+                move m = encode_move(from, to, set.flag == promo_queen ? promo_flags[j] : set.flag);
+                scores[list.size] = m == tt_move ? 1000000 : score_loud(b, theirs, m);
+                list.add(m);
+            }
+        }
+    }
+
+    // make_keys reads whole blocks
+    std::fill_n(scores + list.size, 16, 0);
+}
+
+// all moves with their ordering scores, higher goes first
+void make_moves(const board& b, const attack_maps& attacks, move_list& list, int* scores, move tt_move, int ply)
+{
+    move_sets sets;
+    find_moves(b, attacks, sets, false);
+
     // the answer that worked the last time the opponent played this
     move counter = no_move;
     if (ply >= 1 && td->stack_piece[ply - 1] != no_piece)
     {
-        counter = td->counter_move[td->stack_piece[ply - 1]][td->stack_to[ply - 1]];
+        counter = learned->counter_move[td->stack_piece[ply - 1]][td->stack_to[ply - 1]];
     }
 
     // a quiet move that refuted a sibling position often refutes this one too
     move killer = td->killers[ply];
 
-    // quiet history rows: from/to, piece/to for these pawns, and moves 1, 2 and 4 plies back. null if no move
-    const int16_t* history_row = td->history[b.side][0];
-    const int16_t* pawn_row = td->pawn_history[b.pawn_key % pawn_history_size][0];
-    const int16_t* cont_rows[3] = {nullptr, nullptr, nullptr};
+    // quiet history rows: from/to, piece/to for these pawns, and moves 1, 2 and 4 plies back
+    static constexpr int16_t no_history[12 * 64] = {};
+    const int16_t* history_row = learned->history[b.side][0];
+    const int16_t* pawn_row = learned->pawn_history[b.pawn_key % pawn_history_size][0];
+    const int16_t* cont_rows[3];
     for (int k = 0; k < 3; k++)
     {
         int p = ply - cont_plies[k];
-        if (p >= 0 && td->stack_piece[p] != no_piece)
-        {
-            cont_rows[k] = td->cont_history[td->stack_piece[p]][td->stack_to[p]][0];
-        }
+        bool known = p >= 0 && td->stack_piece[p] != no_piece;
+        cont_rows[k] = known ? learned->cont_history[td->stack_piece[p]][td->stack_to[p]][0] : no_history;
     }
-    const bitboard* threats = td->lesser_threats[ply];
 
-    // their pieces worth more than each of ours, by our piece type
+    // squares where each of our pieces can be hit by something cheaper, pawns count twice
+    bitboard by_pawn = attacks.pawns;
+    bitboard by_minor = by_pawn | attacks.minors;
+    const bitboard cheaper[6] = {0, by_pawn, by_pawn, by_minor, by_minor | attacks.rooks, 0};
+
+    // squares each of our pieces would hit something bigger from
     bitboard theirs = b.colors[b.side ^ 1];
-    bitboard big = theirs & (b.pieces[rook] | b.pieces[queen]);
-    bitboard worth_more[6] = {(theirs & (b.pieces[knight] | b.pieces[bishop])) | big, big, big, theirs & b.pieces[queen], 0, 0};
     bitboard occ = occupied(b);
-
-    for (int i = 0; i < list.size; i++)
+    bitboard big = theirs & (b.pieces[rook] | b.pieces[queen]);
+    bitboard queens = theirs & b.pieces[queen];
+    bitboard not_pawns = big | (theirs & (b.pieces[knight] | b.pieces[bishop]));
+    bitboard hits[6] = {pawn_attack_map(not_pawns, b.side ^ 1), 0, slider_hits(bishop, big, occ), slider_hits(rook, queens, occ), 0, 0};
+    for (bitboard targets = big; targets;)
     {
-        move m = list.moves[i];
-        if (m == tt_move)
-        {
-            scores[i] = 1000000;
-            continue;
-        }
+        hits[knight] |= knight_attacks[pop_lsb(targets)];
+    }
 
-        int from = from_sq(m);
-        int to = to_sq(m);
-        int piece = b.squares[from];
-        if (!is_quiet(b, m))
+    // collect the history numbers first, then add them up in vectors
+    constexpr int room = 256 + 16;
+    int16_t from_to[room];
+    int16_t pawns[room];
+    int16_t cont[3][room];
+    uint8_t loud[256];
+    int louds = 0;
+    int size = 0;
+    for (int k = 0; k < sets.size; k++)
+    {
+        const move_set& set = sets.sets[k];
+        if (set.flag == promo_queen)
         {
-            // most valuable victim first, then what's worked before
-            int score = 0;
-            bool safe = false;
-            if (is_capture(b, m))
+            for (bitboard targets = set.to; targets;)
             {
-                score += 10 * piece_values[captured_type(b, m)];
-                score += td->capture_history[piece][to][captured_type(b, m)] / 4;
-
-                // taking something worth at least as much as what takes it can't lose material
-                // whatever takes back, so see has nothing to say. about a third of all captures
-                int taker = is_promotion(m) ? promo_type(m) : type_of(piece);
-                safe = piece_values[captured_type(b, m)] >= piece_values[taker];
+                int to = pop_lsb(targets);
+                for (move flag : promo_flags)
+                {
+                    list.moves[size] = encode_move(to - set.from, to, flag);
+                    loud[louds] = size;
+                    louds++;
+                    size++;
+                }
             }
-            if (is_promotion(m))
-            {
-                score += piece_values[promo_type(m)];
-            }
-
-            // captures that lose material go after the quiet moves
-            scores[i] = safe || see_at_least(b, m, 0) ? 100000 + score : -100000 + score;
             continue;
         }
-
-        if (m == counter)
+        for (bitboard takes = set.flag == en_passant ? set.to : set.to & theirs; takes;)
         {
-            scores[i] = 85000;
-            continue;
-        }
-        if (m == killer)
-        {
-            scores[i] = 90000;
-            continue;
-        }
-
-        int score = (history_row[from * 64 + to] * 43 + pawn_row[piece * 64 + to] * 57) / 64;
-        if (cont_rows[0] != nullptr)
-        {
-            score += cont_rows[0][piece * 64 + to] * 87 / 64;
-        }
-        if (cont_rows[1] != nullptr)
-        {
-            score += cont_rows[1][piece * 64 + to] * 79 / 64;
-        }
-        if (cont_rows[2] != nullptr)
-        {
-            score += cont_rows[2][piece * 64 + to] * 68 / 64;
+            loud[louds] = size + popcount(set.to & (bb(pop_lsb(takes)) - 1));
+            louds++;
         }
 
         // a piece attacked by something cheaper should usually move, and walking into such an attack is usually
-        // bad. pawn attacks count twice
-        int type = type_of(piece);
-        if (threats[type] & bb(from))
-        {
-            score += threat_escape;
-        }
-        if (threats[type] & bb(to))
-        {
-            score -= threat_enter;
-        }
+        // bad. landing safely where it attacks something worth more makes them answer
+        int type = set.type;
+        bitboard once = 0;
+        bitboard twice = 0;
+        bitboard lands = hits[type];
+        int stay = 0;
         if (type != pawn)
         {
-            // what threatens a knight is exactly their pawn attacks, already worked out for this node
-            if (threats[knight] & bb(from))
-            {
-                score += threat_escape;
-            }
-            if (threats[knight] & bb(to))
-            {
-                score -= threat_enter;
-            }
-        }
+            once = type == king ? by_pawn : cheaper[type] ^ by_pawn;
+            twice = type == king ? 0 : by_pawn;
+            stay = threat_escape * int((once >> set.from & 1) + 2 * (twice >> set.from & 1));
 
-        // landing safely where it attacks something worth more makes them answer
-        if (worth_more[type] && !(threats[type] & bb(to)) && !(type != pawn && (threats[knight] & bb(to))))
-        {
-            bitboard hits = type == pawn ? pawn_attacks[b.side][to] : piece_attacks(type, to, occ ^ bb(from));
-            if (hits & worth_more[type])
+            // it already hits one, so moving along that line still does
+            if ((type == bishop || type == rook) && lands & bb(set.from))
             {
-                score += attack_bonus;
+                lands = slider_hits(type, type == bishop ? big : queens, occ ^ bb(set.from));
             }
+            lands &= ~once & ~twice;
         }
-        scores[i] = score;
+        const int landing[4] = {stay, stay + attack_bonus, stay - threat_enter, stay - 2 * threat_enter};
+
+        // for pawns from is to - step, so moves and history rows are linear in to for them as well
+        int move_step = type == pawn ? 65 : 64;
+        int first_move = (set.flag << 12) + (type == pawn ? -set.from : set.from);
+        int row_step = type == pawn ? 65 : 1;
+        const int16_t* row = history_row + (type == pawn ? -set.from : set.from) * 64;
+        int piece_row = (b.side * 6 + type) * 64;
+        const int16_t* row0 = cont_rows[0] + piece_row;
+        const int16_t* row1 = cont_rows[1] + piece_row;
+        const int16_t* row2 = cont_rows[2] + piece_row;
+        const int16_t* pawns_row = pawn_row + piece_row;
+        for (bitboard targets = set.to; targets;)
+        {
+            int to = pop_lsb(targets);
+            list.moves[size] = first_move + to * move_step;
+            from_to[size] = row[to * row_step];
+            pawns[size] = pawns_row[to];
+            cont[0][size] = row0[to];
+            cont[1][size] = row1[to];
+            cont[2][size] = row2[to];
+            int score = landing[0];
+            score = lands >> to & 1 ? landing[1] : score;
+            score = once >> to & 1 ? landing[2] : score;
+            score = twice >> to & 1 ? landing[3] : score;
+            scores[size] = score;
+            size++;
+        }
+    }
+    list.size = size;
+
+    // pad with zeros so it can go in blocks of 16
+    std::fill_n(scores + size, 16, 0);
+    for (int16_t* numbers : {from_to, pawns, cont[0], cont[1], cont[2]})
+    {
+        std::fill_n(numbers + size, 16, 0);
+    }
+    for (int i = 0; i < size; i += 16)
+    {
+        for (int k = i; k < i + 16; k++)
+        {
+            scores[k] += (from_to[k] * 43 + pawns[k] * 57) / 64 + cont[0][k] * 87 / 64 + cont[1][k] * 79 / 64 + cont[2][k] * 68 / 64;
+        }
+    }
+
+    // each is in the list once at most, so the sum is its place + 1. 0 is not there
+    uint16_t tt_at = 0;
+    uint16_t counter_at = 0;
+    uint16_t killer_at = 0;
+    constexpr move no_such_move = 0xffff;
+    std::fill_n(list.moves + size, 16, no_such_move);
+    for (int i = 0; i < size; i += 16)
+    {
+        for (int k = i; k < i + 16; k++)
+        {
+            uint16_t place = places[k];
+            move m = list.moves[k];
+            tt_at += m == tt_move ? place : 0;
+            counter_at += m == counter ? place : 0;
+            killer_at += m == killer ? place : 0;
+        }
+    }
+    if (killer_at)
+    {
+        scores[killer_at - 1] = 90000;
+    }
+    if (counter_at)
+    {
+        scores[counter_at - 1] = 85000;
+    }
+    for (int k = 0; k < louds; k++)
+    {
+        if (loud[k] != tt_at - 1)
+        {
+            scores[loud[k]] = score_loud(b, attacks, list.moves[loud[k]]);
+        }
+    }
+    if (tt_at)
+    {
+        scores[tt_at - 1] = 1000000;
     }
 }
 
 // scoring once and picking the best each time is cheaper than sorting,
-// a cutoff usually comes after only a few moves
-move pick_move(move_list& list, int* scores, int i)
+// a cutoff usually comes after only a few moves.
+// a key is score * 256 + 255 - place, so the largest one says where it is and ties go to the first.
+// picked moves and the padding up to a multiple of 16 are used_key
+constexpr int used_key = std::numeric_limits<int>::min();
+
+move pick_move(move_list& list, int* scores, int* keys, int i)
 {
-    // best score first, then its move. doing both in one pass was slower
-    int top = scores[i];
-    for (int j = i + 1; j < list.size; j++)
+    int top = used_key;
+    for (int j = i / 16 * 16; j < list.size; j += 16)
     {
-        top = std::max(top, scores[j]);
+        for (int k = 0; k < 16; k++)
+        {
+            top = std::max(top, keys[j + k]);
+        }
     }
-    int best = i;
-    while (scores[best] != top)
-    {
-        best++;
-    }
+    int best = 255 - (top & 255);
     std::swap(list.moves[i], list.moves[best]);
     std::swap(scores[i], scores[best]);
+    keys[best] = scores[best] * 256 + 255 - best;
+    keys[i] = used_key;
     return list.moves[i];
 }
 
+// keys for the moves from first on
+void make_keys(const move_list& list, const int* scores, int* keys, int first)
+{
+    for (int i = first; i < list.size; i += 16)
+    {
+        for (int k = i; k < i + 16; k++)
+        {
+            keys[k] = scores[k] * 256 + 256 - places[k];
+        }
+    }
+    std::fill_n(keys + list.size, 16, used_key);
+}
+
+// picks move i before the last one is searched and starts loading its hash entry
+void pick_ahead(const board& b, move_list& list, int* scores, int* keys, int i)
+{
+    if (i >= list.size)
+    {
+        return;
+    }
+    move m = pick_move(list, scores, keys, i);
+
+    // leaves out lost castling rights and new ep squares, a wrong key just wastes the fetch
+    int from = from_sq(m);
+    int to = to_sq(m);
+    int piece = b.squares[from];
+    uint64_t key = b.key ^ zobrist.side ^ zobrist.pieces[piece][from] ^ zobrist.pieces[piece][to];
+    if (b.squares[to] != no_piece)
+    {
+        key ^= zobrist.pieces[b.squares[to]][to];
+    }
+    if (b.ep != no_square)
+    {
+        key ^= zobrist.ep_file[file_of(b.ep)];
+    }
+    prefetch(key);
+}
+
 // pulls the quiet moves out from first on so pruning can drop the rest in one go. ties keep their old order
-void drop_quiets(const board& b, move_list& list, int* scores, int first)
+void drop_quiets(const board& b, move_list& list, int* scores, int* keys, int first)
 {
     int stay[256];
     int count = 0;
@@ -757,7 +906,7 @@ void drop_quiets(const board& b, move_list& list, int* scores, int first)
     {
         for (int i = first; i < list.size; i++)
         {
-            pick_move(list, scores, i);
+            pick_move(list, scores, keys, i);
         }
     }
 
@@ -772,9 +921,26 @@ void drop_quiets(const board& b, move_list& list, int* scores, int first)
         }
     }
     list.size = kept;
+    make_keys(list, scores, keys, first);
 }
 
-int qsearch(const board& b, int alpha, int beta, int ply)
+// drops moves that aren't in keep, both are in the same order
+void keep_only(move_list& list, int* scores, const move_list& keep)
+{
+    int kept = 0;
+    for (int i = 0; i < list.size && kept < keep.size; i++)
+    {
+        if (list.moves[i] == keep.moves[kept])
+        {
+            list.moves[kept] = list.moves[i];
+            scores[kept] = scores[i];
+            kept++;
+        }
+    }
+    list.size = kept;
+}
+
+int qsearch(const board& b, int alpha, int beta, int ply, bool checked)
 {
     td->nodes++;
     check_time();
@@ -788,7 +954,7 @@ int qsearch(const board& b, int alpha, int beta, int ply)
         return nnue_evaluate(td->acc_stack[ply], b);
     }
 
-    bool checked = in_check(b);
+    td->net_ran[ply] = false;
 
     // with only a king and pawns left, being stalemated is a real possibility
     if (!checked && !(b.colors[b.side] & ~b.pieces[pawn] & ~b.pieces[king]))
@@ -838,28 +1004,33 @@ int qsearch(const board& b, int alpha, int beta, int ply)
         alpha = std::max(alpha, best);
     }
 
-    if (checked)
-    {
-        find_lesser_threats(b, ply);
-    }
     // in check every evasion has to be looked at, not just captures
     move_list list;
-    generate_moves(b, list, !checked);
-    if (checked && list.size == 0)
+    int scores[256 + 16];
+    attack_maps theirs = find_attacks(b);
+    if (checked)
     {
-        return -mate_score + ply;
+        make_moves(b, theirs, list, scores, tt_move, ply);
+        if (list.size == 0)
+        {
+            return -mate_score + ply;
+        }
     }
+    else
+    {
+        make_captures(b, theirs, list, scores, tt_move);
+    }
+    alignas(64) int keys[256 + 16];
+    make_keys(list, scores, keys, 0);
 
-    int scores[256];
-    score_moves(b, list, scores, tt_move, ply);
-
+    int picked = 0;
     for (int i = 0; i < list.size; i++)
     {
-        move m = pick_move(list, scores, i);
+        move m = i < picked ? list.moves[i] : pick_move(list, scores, keys, i);
 
         // a capture that loses material won't help, the stand pat score is already better.
         // score_moves already ran see and put the losing ones last, so the rest lose too
-        if (!checked && m == tt_move && !see_at_least(b, m, 0))
+        if (!checked && m == tt_move && !see_at_least(b, theirs, m, 0))
         {
             continue;
         }
@@ -878,10 +1049,14 @@ int qsearch(const board& b, int alpha, int beta, int ply)
         make_move(next, m);
         prefetch(next.key);
         update(td->acc_stack[ply + 1], td->acc_stack[ply], b, m);
+        bool gives_check = in_check(next);
+        evaluate_ahead(next, ply, best_move == no_move && i == 0, gives_check);
         td->stack_piece[ply] = b.squares[from_sq(m)];
         td->stack_to[ply] = to_sq(m);
+        pick_ahead(b, list, scores, keys, i + 1);
+        picked = i + 2;
 
-        int score = -qsearch(next, -beta, -alpha, ply + 1);
+        int score = -qsearch(next, -beta, -alpha, ply + 1, gives_check);
         if (td->stopped)
         {
             return 0;
@@ -915,11 +1090,10 @@ int qsearch(const board& b, int alpha, int beta, int ply)
 // null_ok is false right after a null move so we never pass twice in a row.
 // cut_node is set where the parent expects this node to fail high.
 // excluded is set when checking whether the hash move is singular: search everything but it
-int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_ok, bool cut_node, move excluded = no_move)
+int negamax(const board& b, int alpha, int beta, int depth, int ply, bool checked, bool null_ok, bool cut_node, move excluded = no_move)
 {
     td->pv_length[ply] = 0;
-
-    bool checked = in_check(b);
+    td->net_ran[ply] = false;
     if (checked)
     {
         depth++;
@@ -927,7 +1101,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
 
     if (depth <= 0)
     {
-        return qsearch(b, alpha, beta, ply);
+        return qsearch(b, alpha, beta, ply, checked);
     }
 
     td->nodes++;
@@ -1016,6 +1190,12 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         depth--;
     }
 
+    // null move's hash entry, loads while the net runs
+    if (null_ok && !pv_node && !checked && depth >= 3)
+    {
+        prefetch(b.key ^ zobrist.side);
+    }
+
     // in check the static eval means nothing, every move has to be looked at anyway
     int raw_eval = checked ? -infinity : cached_evaluate(b, ply);
     int static_eval = checked ? -infinity : corrected_eval(b, raw_eval, ply);
@@ -1061,7 +1241,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
     // razoring: hopelessly below alpha near the leaves, see if qsearch can save it
     if (!pv_node && !checked && excluded == no_move && depth <= 3 && eval + 269 * depth < alpha)
     {
-        int q = qsearch(b, alpha, alpha + 1, ply);
+        int q = qsearch(b, alpha, alpha + 1, ply, checked);
         if (td->stopped)
         {
             return 0;
@@ -1081,14 +1261,15 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         board next = b;
         make_null_move(next);
         prefetch(next.key);
-        td->acc_stack[ply + 1] = td->acc_stack[ply];
+        update(td->acc_stack[ply + 1], td->acc_stack[ply], b, no_move);
+        td->early_eval[ply + 1] = no_eval;
         td->keys[td->key_count] = next.key;
         td->key_count++;
         td->stack_piece[ply] = no_piece;
         td->double_extensions[ply + 1] = td->double_extensions[ply];
 
         int r = (45 + depth * 256 / 50) / 16 + std::clamp((eval - beta) / 512, 0, 3);
-        int score = -negamax(next, -beta, -beta + 1, depth - 1 - r, ply + 1, false, !cut_node);
+        int score = -negamax(next, -beta, -beta + 1, depth - 1 - r, ply + 1, false, false, !cut_node);
 
         td->key_count--;
         if (td->stopped)
@@ -1103,20 +1284,21 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         }
     }
 
+    attack_maps theirs = find_attacks(b);
     move_list list;
-    generate_moves(b, list);
+    int scores[256 + 16];
+    make_moves(b, theirs, list, scores, tt_move, ply);
     if (list.size == 0)
     {
         return checked ? -mate_score + ply : 0;
     }
     if (ply == 0 && root_keep.size > 0)
     {
-        list = root_keep;
+        keep_only(list, scores, root_keep);
     }
 
-    find_lesser_threats(b, ply);
-    int scores[256];
-    score_moves(b, list, scores, tt_move, ply);
+    alignas(64) int keys[256 + 16];
+    make_keys(list, scores, keys, 0);
 
     int old_alpha = alpha;
     int best = -infinity;
@@ -1130,9 +1312,22 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
     move captures_tried[256];
     int capture_count = 0;
 
-    for (int i = 0; i < list.size; i++)
+    // late moves another thread was busy with. they get their turn after the rest, when its answer is
+    // usually in the hash table
+    struct set_aside
     {
-        move m = pick_move(list, scores, i);
+        move m;
+        int reduction;
+    };
+    set_aside aside[8];
+    int aside_count = 0;
+    int aside_quiets = 0;
+
+    int picked = 0;
+    for (int i = 0; i < list.size + aside_count; i++)
+    {
+        const set_aside* again = i >= list.size ? &aside[i - list.size] : nullptr;
+        move m = again != nullptr ? again->m : i < picked ? list.moves[i] : pick_move(list, scores, keys, i);
         bool quiet = is_quiet(b, m);
 
         if (m == excluded)
@@ -1142,19 +1337,19 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
 
         // futility and see pruning judge a quiet move at the depth lmr would give it
         int prune_depth = depth;
-        if (quiet)
+        if (quiet && again == nullptr)
         {
             prune_depth = std::clamp(depth - reductions[std::min(depth, 63)][std::min(i, 63)] / 1024 + scores[i] / 15867, 0, depth);
         }
 
         // no pruning on the pv, in check, or before some move has escaped mate
-        bool can_prune = !pv_node && !checked && best > -mate_bound;
+        bool can_prune = !pv_node && !checked && best > -mate_bound && again == nullptr;
 
         // late move pruning: near the leaves, after enough quiet moves the rest basically never matter.
         // this and futility/history pruning only get stricter down the list, so everything left goes
-        if (can_prune && quiet && depth <= 6 && quiet_count >= (improving ? 4 + depth * depth * 70 / 64 : (4 + depth * depth * 70 / 64) * 52 / 100))
+        if (can_prune && quiet && depth <= 6 && quiet_count + aside_quiets >= (improving ? 4 + depth * depth * 70 / 64 : (4 + depth * depth * 70 / 64) * 52 / 100))
         {
-            drop_quiets(b, list, scores, i + 1);
+            drop_quiets(b, list, scores, keys, i + 1);
             continue;
         }
 
@@ -1162,19 +1357,19 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         // margin on top of the static eval doesn't reach alpha it's not worth searching
         if (can_prune && quiet && prune_depth <= 8 && eval + 136 + 169 * prune_depth - 2 * improving + scores[i] * 3 / 1024 <= alpha)
         {
-            drop_quiets(b, list, scores, i + 1);
+            drop_quiets(b, list, scores, keys, i + 1);
             continue;
         }
 
         // a quiet move that just hangs the piece near the leaves
-        if (can_prune && quiet && prune_depth <= 9 && !see_at_least(b, m, -90 * prune_depth - scores[i] * 2 / 1024))
+        if (can_prune && quiet && prune_depth <= 9 && !see_at_least(b, theirs, m, -90 * prune_depth - scores[i] * 2 / 1024))
         {
             continue;
         }
 
         // a capture that loses a lot of material this close to the leaves isn't worth a search.
         // only ones score_moves already found losing (negative score) need see run again
-        if (can_prune && !quiet && depth <= 6 && scores[i] < 0 && !see_at_least(b, m, -96 * depth))
+        if (can_prune && !quiet && depth <= 6 && scores[i] < 0 && !see_at_least(b, theirs, m, -96 * depth))
         {
             continue;
         }
@@ -1182,7 +1377,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         // a quiet move with a very bad history this close to the leaves isn't worth a search
         if (can_prune && quiet && depth <= 6 && scores[i] < -1849 * depth)
         {
-            drop_quiets(b, list, scores, i + 1);
+            drop_quiets(b, list, scores, keys, i + 1);
             continue;
         }
 
@@ -1194,7 +1389,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         {
             int tt_score = score_from_tt(entry.score, ply);
             int singular_beta = tt_score - 16 * depth / 8;
-            int score = negamax(b, singular_beta - 1, singular_beta, (depth - 1) / 2, ply, false, cut_node, m);
+            int score = negamax(b, singular_beta - 1, singular_beta, (depth - 1) / 2, ply, checked, false, cut_node, m);
 
             // that search ran at this ply too, don't let its line leak out as ours
             td->pv_length[ply] = 0;
@@ -1241,6 +1436,8 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         make_move(next, m);
         prefetch(next.key);
         update(td->acc_stack[ply + 1], td->acc_stack[ply], b, m);
+        bool gives_check = in_check(next);
+        evaluate_ahead(next, ply, i == 0, gives_check);
         td->keys[td->key_count] = next.key;
         td->key_count++;
         td->stack_piece[ply] = b.squares[from_sq(m)];
@@ -1248,21 +1445,25 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
         td->stack_from[ply] = from_sq(m);
         td->double_extensions[ply + 1] = td->double_extensions[ply] + (extension == 2 ? 1 : 0);
 
+        pick_ahead(b, list, scores, keys, i + 1);
+        picked = i + 2;
+
         // first move gets a full window, the rest only have to prove they're
         // no better with a cheap zero window search unless they surprise us
         uint64_t nodes_before = td->nodes;
+        std::atomic<uint64_t>* marked = nullptr;
         int score;
         int beats = 1;
         if (i == 0)
         {
-            score = -negamax(next, -beta, -alpha, new_depth, ply + 1, true, !pv_node && !cut_node);
+            score = -negamax(next, -beta, -alpha, new_depth, ply + 1, gives_check, true, !pv_node && !cut_node);
         }
         else
         {
             // late move reductions: quiet moves this far down the list rarely turn out best,
             // search them shallower and only go full depth if they beat alpha anyway
-            int reduction = 0;
-            if (depth >= 3 && quiet && !checked && !in_check(next))
+            int reduction = again != nullptr ? again->reduction : 0;
+            if (again == nullptr && depth >= 3 && quiet && !checked && !gives_check)
             {
                 // summed in 1024ths of a ply, so a term can weigh less than a whole one
                 int r = reductions[std::min(depth, 63)][std::min(i, 63)];
@@ -1312,7 +1513,23 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
                 reduction = std::clamp(r / 1024, 0, depth - 2);
             }
 
-            score = -negamax(next, -alpha - 1, -alpha, new_depth - reduction, ply + 1, true, true);
+            // mark this position as being searched. if another thread is already there do something else first
+            if (pool.size() > 1 && excluded == no_move && new_depth - reduction >= 3)
+            {
+                std::atomic<uint64_t>& here = busy[(next.key >> 32) % 4096];
+                bool taken = here.exchange(next.key) == next.key;
+                if (taken && again == nullptr && aside_count < 8)
+                {
+                    aside[aside_count] = {m, reduction};
+                    aside_count++;
+                    aside_quiets += quiet;
+                    td->key_count--;
+                    continue;
+                }
+                marked = &here;
+            }
+
+            score = -negamax(next, -alpha - 1, -alpha, new_depth - reduction, ply + 1, gives_check, true, true);
             if (score > alpha && reduction > 0)
             {
                 // a big surprise gets a deeper look, a marginal one a shallower one
@@ -1326,15 +1543,19 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
                 {
                     research_depth--;
                 }
-                score = -negamax(next, -alpha - 1, -alpha, research_depth, ply + 1, true, !cut_node);
+                score = -negamax(next, -alpha - 1, -alpha, research_depth, ply + 1, gives_check, true, !cut_node);
             }
             if (score > alpha && score < beta)
             {
                 beats++;
-                score = -negamax(next, -beta, -alpha, new_depth, ply + 1, true, false);
+                score = -negamax(next, -beta, -alpha, new_depth, ply + 1, gives_check, true, false);
             }
         }
 
+        if (marked != nullptr)
+        {
+            *marked = 0;
+        }
         td->key_count--;
         if (ply == 0)
         {
@@ -1374,7 +1595,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
                     td->killers[ply] = m;
                     if (ply >= 1 && td->stack_piece[ply - 1] != no_piece)
                     {
-                        td->counter_move[td->stack_piece[ply - 1]][td->stack_to[ply - 1]] = m;
+                        learned->counter_move[td->stack_piece[ply - 1]][td->stack_to[ply - 1]] = m;
                     }
                     // a move that kept beating searches meant to dismiss it earns more
                     update_quiet(b, m, ply, bonus * (34 * (beats - 1) + 64) / 64);
@@ -1425,7 +1646,7 @@ int negamax(const board& b, int alpha, int beta, int depth, int ply, bool null_o
     // nothing worked for us here, so the quiet move that got the opponent here was a good one
     if (best_move == no_move && ply >= 1 && td->stack_piece[ply - 1] != no_piece && b.halfmove > 0)
     {
-        apply_bonus(td->history[b.side ^ 1][td->stack_from[ply - 1]][td->stack_to[ply - 1]], history_bonus(depth));
+        apply_bonus(learned->history[b.side ^ 1][td->stack_from[ply - 1]][td->stack_to[ply - 1]], history_bonus(depth));
     }
 
     tt_store(b.key, best_move, score_to_tt(best, ply), depth, bound);
@@ -1471,7 +1692,8 @@ void print_info(int depth, int score)
     }
     else
     {
-        info << "cp " << score;
+        // search units are about 2.5 times the usual ones, print so +1.00 wins half the games
+        info << "cp " << score * 2 / 5;
     }
 
     int ms = elapsed_ms();
@@ -1508,7 +1730,7 @@ bool iterate(const board& b, int depth, int& score)
     int fail_highs = 0;
     while (true)
     {
-        int result = negamax(b, alpha, beta, std::max(1, depth - fail_highs), 0, true, false);
+        int result = negamax(b, alpha, beta, std::max(1, depth - fail_highs), 0, in_check(b), true, false);
         if (td->stopped)
         {
             return false;
@@ -1540,6 +1762,7 @@ void start_thread_search(const board& b, const std::vector<uint64_t>& game_keys)
     td->stopped = false;
     std::memset(td->root_nodes, 0, sizeof(td->root_nodes));
     refresh(td->acc_stack[0], b);
+    td->early_eval[0] = no_eval;
     int first = std::max(int(game_keys.size()) - max_game_keys, 0);
     td->key_count = 0;
     for (int i = first; i < int(game_keys.size()); i++)
@@ -1571,15 +1794,15 @@ struct helper_job
     int max_depth;
 };
 
-// a helper thread searches the same root into the same tt until the main thread is done (lazy smp).
-// odd helpers start a ply deeper so the threads don't all work on the same depth at once
+// a helper thread searches the same root into the same tables until the main thread is done (lazy smp).
+// setting aside the late moves another thread is at keeps them apart
 void* run_helper(void* arg)
 {
     helper_job* job = static_cast<helper_job*>(arg);
     td = pool[job->id];
     start_thread_search(job->b, job->keys);
     int score = 0;
-    int depth = 1 + job->id % 2;
+    int depth = 1;
     while (depth <= job->max_depth && !stop_all.load())
     {
         td->root_depth = depth;
@@ -1764,6 +1987,7 @@ void init_search()
     eval_cache = static_cast<uint64_t*>(alloc_table(eval_cache_size * sizeof(uint64_t)));
     set_threads(1);
     init_cuckoo();
+    learned = static_cast<learned_tables*>(alloc_table(sizeof(learned_tables)));
     for (int depth = 1; depth < 64; depth++)
     {
         for (int i = 1; i < 64; i++)
@@ -1776,15 +2000,5 @@ void init_search()
 void clear_search()
 {
     tt_clear();
-    for (thread_data* d : pool)
-    {
-        std::memset(d->history, 0, sizeof(d->history));
-        std::memset(d->cont_history, 0, sizeof(d->cont_history));
-        std::memset(d->capture_history, 0, sizeof(d->capture_history));
-        std::memset(d->pawn_history, 0, sizeof(d->pawn_history));
-        std::memset(d->correction, 0, sizeof(d->correction));
-        std::memset(d->counter_move, 0, sizeof(d->counter_move));
-        std::memset(d->piece_correction, 0, sizeof(d->piece_correction));
-        std::memset(d->pair_correction, 0, sizeof(d->pair_correction));
-    }
+    std::memset(learned, 0, sizeof(learned_tables));
 }

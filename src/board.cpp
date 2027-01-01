@@ -9,27 +9,20 @@ namespace
 constexpr std::string_view piece_chars = "PNBRQKpnbrqk";
 constexpr std::string_view castling_chars = "KQkq";
 
-// castling rights lost when anything moves from or to sq
-int castling_lost(int sq)
+// castling rights lost when anything moves from or to each square
+constexpr std::array<int, 64> castling_lost_table()
 {
-    switch (sq)
-    {
-    case e1:
-        return white_kingside | white_queenside;
-    case h1:
-        return white_kingside;
-    case a1:
-        return white_queenside;
-    case e8:
-        return black_kingside | black_queenside;
-    case h8:
-        return black_kingside;
-    case a8:
-        return black_queenside;
-    default:
-        return 0;
-    }
+    std::array<int, 64> lost{};
+    lost[e1] = white_kingside | white_queenside;
+    lost[h1] = white_kingside;
+    lost[a1] = white_queenside;
+    lost[e8] = black_kingside | black_queenside;
+    lost[h8] = black_kingside;
+    lost[a8] = black_queenside;
+    return lost;
 }
+
+constexpr std::array<int, 64> castling_lost = castling_lost_table();
 
 }
 
@@ -41,15 +34,24 @@ void make_move(board& b, move m)
     int to = to_sq(m);
     int flag = flag_of(m);
 
-    b.halfmove++;
-    if (type_of(b.squares[from]) == pawn)
-    {
-        b.halfmove = 0;
-    }
-    if (us == black)
-    {
-        b.fullmove++;
-    }
+    // no branches here, they mispredict too much. taking nothing looks like a pawn that isn't there
+    int piece = b.squares[from];
+    int taken = b.squares[to];
+    int type = type_of(piece);
+    int taken_type = type_of(taken);
+    uint64_t moved_key = zobrist.pieces[piece][from] ^ zobrist.pieces[piece][to];
+    uint64_t taken_key = zobrist.pieces[taken][to];
+    b.pieces[taken_type] &= ~bb(to);
+    b.colors[them] &= ~bb(to);
+    b.pieces[type] ^= bb(from) | bb(to);
+    b.colors[us] ^= bb(from) | bb(to);
+    b.squares[from] = no_piece;
+    b.squares[to] = piece;
+    b.key ^= moved_key ^ taken_key ^ zobrist.side;
+    b.pawn_key ^= (type == pawn ? moved_key : 0) ^ (taken_type == pawn ? taken_key : 0);
+    b.halfmove = type == pawn || taken != no_piece ? 0 : b.halfmove + 1;
+    b.fullmove += us;
+    b.side = them;
 
     if (b.ep != no_square)
     {
@@ -57,23 +59,17 @@ void make_move(board& b, move m)
         b.ep = no_square;
     }
 
-    if (b.squares[to] != no_piece)
+    if (flag == double_push)
     {
-        remove_piece(b, to);
-        b.halfmove = 0;
+        // same rule as from_fen, only set ep if a pawn can take
+        int ep = (from + to) / 2;
+        if (pawn_attacks[us][ep] & piece_bb(b, them, pawn))
+        {
+            b.ep = ep;
+            b.key ^= zobrist.ep_file[file_of(ep)];
+        }
     }
-
-    if (is_promotion(m))
-    {
-        remove_piece(b, from);
-        put_piece(b, make_piece(us, promo_type(m)), to);
-    }
-    else
-    {
-        move_piece(b, from, to);
-    }
-
-    if (flag == en_passant)
+    else if (flag == en_passant)
     {
         remove_piece(b, ep_victim(us, to));
     }
@@ -89,23 +85,15 @@ void make_move(board& b, move m)
             move_piece(b, to - 2, to + 1);
         }
     }
-    else if (flag == double_push)
+    else if (is_promotion(m))
     {
-        // same rule as from_fen, only set ep if a pawn can take
-        int ep = (from + to) / 2;
-        if (pawn_attacks[us][ep] & piece_bb(b, them, pawn))
-        {
-            b.ep = ep;
-            b.key ^= zobrist.ep_file[file_of(ep)];
-        }
+        remove_piece(b, to);
+        put_piece(b, make_piece(us, promo_type(m)), to);
     }
 
-    int castling = b.castling & ~castling_lost(from) & ~castling_lost(to);
+    int castling = b.castling & ~castling_lost[from] & ~castling_lost[to];
     b.key ^= zobrist.castling[b.castling] ^ zobrist.castling[castling];
     b.castling = castling;
-
-    b.side = them;
-    b.key ^= zobrist.side;
 }
 
 void make_null_move(board& b)

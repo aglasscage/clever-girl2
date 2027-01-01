@@ -1,4 +1,6 @@
 build/
+asm/obj/
+asm/gen/
 tests/local/
 .DS_Store
 *.swp

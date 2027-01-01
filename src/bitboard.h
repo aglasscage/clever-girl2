@@ -146,3 +146,13 @@ inline bitboard piece_attacks(int type, int sq, bitboard occ)
         return 0;
     }
 }
+
+// squares the pawns of one side attack
+constexpr bitboard pawn_attack_map(bitboard p, int color)
+{
+    if (color == white)
+    {
+        return ((p << 7) & ~file_h) | ((p << 9) & ~file_a);
+    }
+    return ((p >> 9) & ~file_h) | ((p >> 7) & ~file_a);
+}

@@ -28,6 +28,50 @@ s3 = 1 << 13
 q = 2048
 
 
+def pair_order(l1):
+    """an order for the first layer's pairs where the avx2 loop's 16 bit sums can't overflow. it adds 256
+    pairs up in 16 lanes, 16 to a lane, so swap pairs between lanes until no output's lane is too heavy"""
+    half = l1.shape[2] // 2
+    limit = 32767 // 127
+    # weight of each sign per pair, for every bucket, side and output
+    w = np.concatenate([l1[:, :, :half], l1[:, :, half:]], axis=1).reshape(-1, half).T.astype(np.int64)
+    cost = np.concatenate([np.maximum(w, 0), np.maximum(-w, 0)], axis=1)
+
+    def over(sums):
+        return (np.maximum(sums - limit, 0) ** 2).sum(-1)
+
+    rng = np.random.default_rng(1)
+    count = half // 16
+    lanes = rng.permutation(half).reshape(count, 16)
+    total = cost[lanes].sum(1)
+    bad = over(total)
+    for _ in range(1000000):
+        if not bad.any():
+            break
+        i = int(bad.argmax()) if rng.random() < 0.7 else int(rng.integers(count))
+        j, x = int(rng.integers(count)), int(rng.integers(16))
+        if i == j:
+            continue
+        gain = cost[lanes[j]] - cost[lanes[i, x]]
+        a, b = over(total[i] + gain), over(total[j] - gain)
+        y = int((a + b).argmin())
+        if a[y] + b[y] <= bad[i] + bad[j]:
+            lanes[i, x], lanes[j, y] = lanes[j, y], lanes[i, x]
+            total[i] += gain[y]
+            total[j] -= gain[y]
+            bad[i], bad[j] = a[y], b[y]
+    assert not bad.any(), "no order found that fits 16 bit sums"
+
+    # a lane gets two neighbors from each of 8 blocks of 32, in the order avx2 packs them
+    packed = np.concatenate([np.arange(0, 8), np.arange(16, 24), np.arange(8, 16), np.arange(24, 32)])
+    order = np.zeros((half // 32, 32), int)
+    for lane in range(count):
+        part, k = divmod(lane, 16)
+        order[8 * part:8 * part + 8, packed[2 * k:2 * k + 2]] = lanes[lane].reshape(8, 2)
+    order = order.flatten()
+    return np.concatenate([order, order + half])
+
+
 def write_net(parts, path):
     ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b = parts
     h = len(ft_b)
@@ -35,13 +79,15 @@ def write_net(parts, path):
     clipped = np.mean(np.abs(l1) > 127)
     if clipped > 0:
         print(f"{clipped:.4%} of the second layer's weights clipped to 8 bits")
+    l1 = np.clip(l1, -127, 127).reshape(-1, l2_size, h)
+    order = pair_order(l1)
     with open(path, "wb") as f:
         f.write(np.int32(net_marker).tobytes())
-        f.write(np.round(ft_w * qa).astype(np.int16).tobytes())
-        f.write(np.round(ft_b * qa).astype(np.int16).tobytes())
+        f.write(np.round(ft_w * qa).astype(np.int16).reshape(-1, h)[:, order].tobytes())
+        f.write(np.round(ft_b * qa).astype(np.int16)[order].tobytes())
         # the transposed save is [bucket][output][input] for all three. the engine wants the second
         # as [bucket][group of 4 inputs][output][input in the group]
-        l1 = np.clip(l1, -127, 127).reshape(-1, l2_size, h // 4, 4).transpose(0, 2, 1, 3)
+        l1 = l1[:, :, order].reshape(-1, l2_size, h // 4, 4).transpose(0, 2, 1, 3)
         f.write(np.ascontiguousarray(l1).astype(np.int8).tobytes())
         f.write(np.round(l1_b * s1).astype(np.int32).tobytes())
         # the third by pairs of inputs, each output's two weights side by side

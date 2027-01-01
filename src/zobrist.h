@@ -4,7 +4,8 @@
 
 struct zobrist_keys
 {
-    uint64_t pieces[12][64];
+    // no_piece is all zeros so make_move needs no branch
+    uint64_t pieces[13][64];
     uint64_t castling[16];
     uint64_t ep_file[8];
     uint64_t side;

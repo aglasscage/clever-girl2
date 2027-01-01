@@ -8,37 +8,39 @@ bitboard shift(bitboard b, int offset)
     return offset > 0 ? b << offset : b >> -offset;
 }
 
-// every pawn in targets moved by the same offset, so from is just to - offset
-void add_pawn_moves(move_list& list, bitboard targets, int offset, int flag, bitboard pinned, int king_sq)
+// pawn moves to these squares, all by the same step. pinned ones stay on the pin line
+void add_pawn_moves(move_sets& sets, bitboard targets, int step, int flag, bitboard pinned, int king_sq)
 {
-    while (targets)
+    while (pinned)
     {
-        int to = pop_lsb(targets);
-        int from = to - offset;
-
-        // a pinned pawn has to stay on the pin line
-        if ((pinned & bb(from)) && !(line_bb[king_sq][from] & bb(to)))
+        int from = pop_lsb(pinned);
+        bitboard to = shift(bb(from), step);
+        if (!(line_bb[king_sq][from] & to))
         {
-            continue;
-        }
-
-        if (rank_of(to) == 0 || rank_of(to) == 7)
-        {
-            list.add(encode_move(from, to, promo_queen));
-            list.add(encode_move(from, to, promo_knight));
-            list.add(encode_move(from, to, promo_rook));
-            list.add(encode_move(from, to, promo_bishop));
-        }
-        else
-        {
-            list.add(encode_move(from, to, flag));
+            targets &= ~to;
         }
     }
+
+    // same order as looping over all of them
+    sets.add(targets & rank_1, pawn, step, promo_queen);
+    sets.add(targets & ~rank_1 & ~rank_8, pawn, step, flag);
+    sets.add(targets & rank_8, pawn, step, promo_queen);
 }
 
 bool attacked(const board& b, int sq, int by)
 {
     return attackers_to(b, sq, occupied(b)) & b.colors[by];
+}
+
+// everything these pieces attack
+bitboard attacks_of(int type, bitboard pieces, bitboard occ)
+{
+    bitboard squares = 0;
+    while (pieces)
+    {
+        squares |= piece_attacks(type, pop_lsb(pieces), occ);
+    }
+    return squares;
 }
 
 }
@@ -61,7 +63,22 @@ bool in_check(const board& b)
     return attacked(b, lsb(piece_bb(b, b.side, king)), b.side ^ 1);
 }
 
-void generate_moves(const board& b, move_list& list, bool captures_only)
+attack_maps find_attacks(const board& b)
+{
+    int them = b.side ^ 1;
+    bitboard occ = occupied(b);
+    bitboard bishops = attacks_of(bishop, piece_bb(b, them, bishop), occ);
+    bitboard queens = attacks_of(queen, piece_bb(b, them, queen), occ);
+    attack_maps maps;
+    maps.pawns = pawn_attack_map(piece_bb(b, them, pawn), them);
+    maps.minors = attacks_of(knight, piece_bb(b, them, knight), occ) | bishops;
+    maps.rooks = attacks_of(rook, piece_bb(b, them, rook), occ);
+    maps.sliders = bishops | maps.rooks | queens;
+    maps.all = maps.pawns | maps.minors | maps.sliders | king_attacks[lsb(piece_bb(b, them, king))];
+    return maps;
+}
+
+void find_moves(const board& b, const attack_maps& attacks, move_sets& sets, bool captures_only)
 {
     int us = b.side;
     int them = us ^ 1;
@@ -69,19 +86,21 @@ void generate_moves(const board& b, move_list& list, bool captures_only)
     bitboard ours = b.colors[us];
     bitboard theirs = b.colors[them];
     int king_sq = lsb(piece_bb(b, us, king));
-    bitboard checkers = attackers_to(b, king_sq, occ) & theirs;
     bitboard targets = captures_only ? theirs : ~ours;
 
-    // take the king off the board when testing its moves so it can't hide behind itself
-    bitboard king_moves = king_attacks[king_sq] & targets;
-    while (king_moves)
+    // can't go where they attack, or back along the line of a check
+    bitboard king_moves = king_attacks[king_sq] & targets & ~attacks.all;
+    bitboard checkers = 0;
+    if (attacks.all & bb(king_sq))
     {
-        int to = pop_lsb(king_moves);
-        if (!(attackers_to(b, to, occ ^ bb(king_sq)) & theirs))
+        checkers = attackers_to(b, king_sq, occ) & theirs;
+        for (bitboard lines = checkers & ~b.pieces[pawn] & ~b.pieces[knight]; lines;)
         {
-            list.add(encode_move(king_sq, to, normal));
+            int from = pop_lsb(lines);
+            king_moves &= ~line_bb[king_sq][from] | bb(from);
         }
     }
+    sets.add(king_moves, king, king_sq, normal);
 
     // double check means only the king can move
     if (popcount(checkers) > 1)
@@ -122,11 +141,7 @@ void generate_moves(const board& b, move_list& list, bool captures_only)
             {
                 moves &= line_bb[king_sq][from];
             }
-
-            while (moves)
-            {
-                list.add(encode_move(from, pop_lsb(moves), normal));
-            }
+            sets.add(moves, type, from, normal);
         }
     }
 
@@ -150,10 +165,10 @@ void generate_moves(const board& b, move_list& list, bool captures_only)
     bitboard left_captures = shift(pawns & ~file_a, up - 1) & theirs & check_mask;
     bitboard right_captures = shift(pawns & ~file_h, up + 1) & theirs & check_mask;
 
-    add_pawn_moves(list, single & check_mask, up, normal, pinned, king_sq);
-    add_pawn_moves(list, double_pushes, 2 * up, double_push, pinned, king_sq);
-    add_pawn_moves(list, left_captures, up - 1, normal, pinned, king_sq);
-    add_pawn_moves(list, right_captures, up + 1, normal, pinned, king_sq);
+    add_pawn_moves(sets, single & check_mask, up, normal, pinned & pawns, king_sq);
+    add_pawn_moves(sets, double_pushes, 2 * up, double_push, pinned & pawns, king_sq);
+    add_pawn_moves(sets, left_captures, up - 1, normal, pinned & pawns, king_sq);
+    add_pawn_moves(sets, right_captures, up + 1, normal, pinned & pawns, king_sq);
 
     // ep is rare and has odd cases (two pawns leave the same rank) so just play it and check
     if (b.ep != no_square)
@@ -161,12 +176,12 @@ void generate_moves(const board& b, move_list& list, bool captures_only)
         bitboard ep_pawns = pawn_attacks[them][b.ep] & pawns;
         while (ep_pawns)
         {
-            move m = encode_move(pop_lsb(ep_pawns), b.ep, en_passant);
+            int from = pop_lsb(ep_pawns);
             board next = b;
-            make_move(next, m);
+            make_move(next, encode_move(from, b.ep, en_passant));
             if (!attacked(next, king_sq, them))
             {
-                list.add(m);
+                sets.add(bb(b.ep), pawn, b.ep - from, en_passant);
             }
         }
     }
@@ -178,20 +193,38 @@ void generate_moves(const board& b, move_list& list, bool captures_only)
         int kingside = us == white ? white_kingside : black_kingside;
         int queenside = us == white ? white_queenside : black_queenside;
 
-        if ((b.castling & kingside)
-            && !(occ & (bb(king_sq + 1) | bb(king_sq + 2)))
-            && !attacked(b, king_sq + 1, them)
-            && !attacked(b, king_sq + 2, them))
+        if ((b.castling & kingside) && !((occ | attacks.all) & (bb(king_sq + 1) | bb(king_sq + 2))))
         {
-            list.add(encode_move(king_sq, king_sq + 2, castle));
+            sets.add(bb(king_sq + 2), king, king_sq, castle);
         }
 
         if ((b.castling & queenside)
-            && !(occ & (bb(king_sq - 1) | bb(king_sq - 2) | bb(king_sq - 3)))
-            && !attacked(b, king_sq - 1, them)
-            && !attacked(b, king_sq - 2, them))
+            && !(occ & bb(king_sq - 3))
+            && !((occ | attacks.all) & (bb(king_sq - 1) | bb(king_sq - 2))))
         {
-            list.add(encode_move(king_sq, king_sq - 2, castle));
+            sets.add(bb(king_sq - 2), king, king_sq, castle);
+        }
+    }
+}
+
+void generate_moves(const board& b, move_list& list, bool captures_only)
+{
+    move_sets sets;
+    find_moves(b, find_attacks(b), sets, captures_only);
+    for (int i = 0; i < sets.size; i++)
+    {
+        const move_set& set = sets.sets[i];
+        for (bitboard targets = set.to; targets;)
+        {
+            int to = pop_lsb(targets);
+            int from = set.type == pawn ? to - set.from : set.from;
+            list.add(encode_move(from, to, set.flag));
+            if (set.flag == promo_queen)
+            {
+                list.add(encode_move(from, to, promo_knight));
+                list.add(encode_move(from, to, promo_rook));
+                list.add(encode_move(from, to, promo_bishop));
+            }
         }
     }
 }
